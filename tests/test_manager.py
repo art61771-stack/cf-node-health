@@ -47,6 +47,8 @@ class ManagerTests(unittest.TestCase):
         out = run_manager(original, {"failures": {}}, lambda node: CheckResult(True),
                           lambda region: "", UUID)
         self.assertTrue(out.complete)
+        self.assertTrue(out.report["shape_valid"])
+        self.assertEqual(50, out.report["slots"])
         self.assertEqual(50, len(out.add_txt.strip().splitlines()))
         self.assertEqual(49, len({node.endpoint.lower() for node in out.nodes}))
         self.assertEqual(50, len({(node.endpoint.lower(), node.path) for node in out.nodes}))

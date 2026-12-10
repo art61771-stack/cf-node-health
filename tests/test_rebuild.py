@@ -51,6 +51,20 @@ class BenchmarkRankingTests(unittest.TestCase):
         self.assertEqual(1, out.report["shortages"]["HK"])
         self.assertNotIn("endpoint", str(out.report).lower())
 
+    def test_global_endpoint_duplicates_across_regions_fail_closed(self):
+        def candidate_loader(region):
+            return f"198.51.100.7:443 {MARKERS[region]}"
+
+        out = run_rebuild_best(
+            current_nodes(), candidate_loader,
+            lambda node: (BenchmarkResult(0, 3) if node.endpoint.startswith("old-")
+                         else BenchmarkResult(3, 3, (0.1, 0.1, 0.1))), UUID, pool_limit=11,
+        )
+        self.assertFalse(out.complete)
+        self.assertEqual("", out.add_txt)
+        self.assertEqual(10, out.report["shortages"]["TW"])
+        self.assertNotIn("198.51.100.7", str(out.report))
+
     def test_complete_shape_fixed_slots_and_global_uniqueness(self):
         def benchmark(node):
             suffix = sum(node.endpoint.encode()) % 50
