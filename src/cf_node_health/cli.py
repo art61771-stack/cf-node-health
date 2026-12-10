@@ -32,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force-slots", default="", help="comma-separated anonymous slots, e.g. HK:02,HK:05")
     parser.add_argument("--state", default="data/state.json")
     parser.add_argument("--status", default="data/status.json")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="validate subscription and state without probing nodes or publishing")
     args = parser.parse_args(argv)
     stage = "path_validation"
     publication_ack = "not_received"
@@ -42,6 +44,15 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("state and status paths must differ")
         stage = "secret_loading"
         subscription_url = _secret("SUBSCRIPTION_URL")
+        if args.preflight_only:
+            stage = "subscription_fetch"
+            subscription_text = fetch_text(subscription_url)
+            stage = "subscription_parse"
+            nodes = parse_qx(subscription_text)
+            stage = "state_load"
+            state = load_state(state_path.read_text() if state_path.exists() else None)
+            print(f"Preflight passed: nodes={len(nodes)} fixed_slots=valid state_failure_slots={len(state['failures'])} rejected_hashes={len(state['rejected'])}")
+            return 0
         node_uuid = _secret("NODE_UUID")
         maintenance_url = _secret("MAINT_URL")
         maintenance_token = _secret("MAINT_TOKEN")
