@@ -81,11 +81,9 @@ def parse_qx(text: str) -> list[Node]:
         raise InputValidationError("subscription_node_count_invalid")
     expected = {(region, index) for region, values in RANGES.items() for index in values}
     actual = {(n.region, n.index) for n in nodes}
-    endpoint_keys = {endpoint_key(node.endpoint) for node in nodes}
-    if actual != expected or len(actual) != len(nodes):
-        raise InputValidationError("subscription_slots_invalid")
-    if len(endpoint_keys) != len(nodes):
-        raise InputValidationError("subscription_endpoint_duplicate")
+    endpoint_paths = {(endpoint_key(node.endpoint), node.path) for node in nodes}
+    if len(endpoint_paths) != len(nodes):
+        raise InputValidationError("subscription_node_duplicate")
     return sorted(nodes, key=lambda n: n.index)
 
 

@@ -35,17 +35,30 @@ class ParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             split_endpoint("edge.example.com:0")
 
-    def test_duplicate_endpoint_rejected(self):
+    def test_same_entry_endpoint_with_distinct_paths_is_allowed(self):
         labels = {"HK": "香港", "TW": "台湾", "SG": "新加坡", "US": "美国", "DE": "德国"}
         lines = []
         for block, region in enumerate(("HK", "TW", "SG", "US", "DE")):
             for index in range(block * 10 + 1, block * 10 + 11):
-                host = "same.example.com" if index == 1 else "SAME.EXAMPLE.COM." if index == 2 else f"edge-{index}.example.com"
+                host = "same.example.com" if index in (1, 2) else f"edge-{index}.example.com"
                 lines.append(
                     f"vless = {host}:443, password=00000000-0000-0000-0000-000000000000, "
                     f"obfs=wss, obfs-host=quiet-meadow-pages-qx.pages.dev, obfs-uri=/old/{index}, tag={labels[region]} {index:02d}"
                 )
-        with self.assertRaisesRegex(ValueError, "subscription_endpoint_duplicate"):
+        self.assertEqual(50, len(parse_qx("\n".join(lines))))
+
+    def test_duplicate_logical_node_rejected(self):
+        labels = {"HK": "香港", "TW": "台湾", "SG": "新加坡", "US": "美国", "DE": "德国"}
+        lines = []
+        for block, region in enumerate(("HK", "TW", "SG", "US", "DE")):
+            for index in range(block * 10 + 1, block * 10 + 11):
+                host = "same.example.com" if index in (1, 2) else f"edge-{index}.example.com"
+                path = "/old/1" if index == 2 else f"/old/{index}"
+                lines.append(
+                    f"vless = {host}:443, password=00000000-0000-0000-0000-000000000000, "
+                    f"obfs=wss, obfs-host=quiet-meadow-pages-qx.pages.dev, obfs-uri={path}, tag={labels[region]} {index:02d}"
+                )
+        with self.assertRaisesRegex(ValueError, "subscription_node_duplicate"):
             parse_qx("\n".join(lines))
 
     def test_rejects_duplicate_and_malformed_fields(self):
