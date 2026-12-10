@@ -14,9 +14,18 @@ from typing import Callable, Iterable
 import requests
 
 from .models import BenchmarkResult, CheckResult, Node, REGIONS, REGION_COLO, REGION_LABEL, RANGES
+from .parser import endpoint_key
 
 CANDIDATE_URL = "https://raw.githubusercontent.com/wanwushequ/cfyxip/main/random-region/{region}/100.txt"
 _ENDPOINT_RE = re.compile(r"(?<![\w.-])(\[[0-9a-fA-F:]+\]|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?")
+
+
+def _endpoint_hashes(value: str) -> set[str]:
+    """Return legacy and canonical anonymous hashes for state compatibility."""
+    legacy = hashlib.sha256(value.lower().encode()).hexdigest()
+    host, port = endpoint_key(value)
+    canonical = hashlib.sha256(f"{host}\x00{port}".encode("ascii")).hexdigest()
+    return {legacy, canonical}
 
 
 @dataclass(slots=True)
@@ -50,6 +59,7 @@ def load_state(text: str | None) -> dict:
 def parse_candidates(text: str, region: str) -> list[str]:
     marker = REGION_COLO[region]
     result: list[str] = []
+    seen: set[tuple[str, int]] = set()
     for line in text.splitlines():
         if marker and marker.upper() not in line.upper():
             continue
@@ -58,7 +68,12 @@ def parse_candidates(text: str, region: str) -> list[str]:
             continue
         host, port = match.group(1), match.group(2) or "443"
         endpoint = f"{host}:{port}"
-        if endpoint not in result:
+        try:
+            key = endpoint_key(endpoint)
+        except ValueError:
+            continue
+        if key not in seen:
+            seen.add(key)
             result.append(endpoint)
     return result
 
@@ -77,7 +92,9 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
     rng = rng or random.SystemRandom()
     previous = state.get("failures", {})
     rejected = set(state.get("rejected", []))
-    endpoint_hash = lambda value: hashlib.sha256(value.lower().encode()).hexdigest()
+    def is_rejected(value: str) -> bool:
+        return bool(_endpoint_hashes(value) & rejected)
+
     results = check_parallel(nodes, checker)
     failures: dict[str, int] = {}
     slot_key = lambda node: f"{node.region}:{node.index:02d}"
@@ -98,7 +115,7 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
         check_rows.append({"region": node.region, "index": node.index, "ok": (result.ok or protected) and not forced,
                            "forced": forced, "protected": protected, "failure_rounds": count})
 
-    used = {node.endpoint.lower() for node in nodes}
+    used = {endpoint_key(node.endpoint) for node in nodes}
     replacements: dict[int, Node] = {}
     replacement_rows: list[dict] = []
     shortages: dict[str, int] = {}
@@ -113,7 +130,14 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
             ipv4 = bool(re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host))
             return (0 if ipv4 and port == "443" else 1, value.lower())
         candidates.sort(key=candidate_priority)
-        available = [value for value in candidates if value.lower() not in used and endpoint_hash(value) not in rejected]
+        available = []
+        for value in candidates:
+            try:
+                key = endpoint_key(value)
+            except ValueError:
+                continue
+            if key not in used and not is_rejected(value):
+                available.append(value)
         for old in targets:
             accepted: Node | None = None
             while available:
@@ -122,7 +146,7 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
                 # Prefer deterministic characteristics observed on phone-stable
                 # anchors: numeric IPv4 on standard TLS 443. Other endpoints
                 # remain fallback candidates for regions with small pools.
-                used.add(endpoint.lower())
+                used.add(endpoint_key(endpoint))
                 if checker(candidate).ok:
                     accepted = candidate
                     break
@@ -131,7 +155,7 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
                 replacement_rows.append({"region": region, "index": old.index, "replaced": False})
             else:
                 replacements[old.index] = accepted
-                rejected.add(endpoint_hash(old.endpoint))
+                rejected.update(_endpoint_hashes(old.endpoint))
                 failures[slot_key(old)] = 0
                 replacement_rows.append({"region": region, "index": old.index, "replaced": True})
 
@@ -165,12 +189,12 @@ def run_rebuild_best(nodes: list[Node], candidate_loader: Callable[[str], str],
     pools: dict[str, list[Node]] = {}
     for region in REGIONS:
         endpoints: list[str] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, int]] = set()
         # Preserve current endpoints in the pool, then fill from the source.
         values = [n.endpoint for n in nodes if n.region == region]
         values.extend(parse_candidates(candidate_loader(region), region))
         for endpoint in values:
-            key = endpoint.lower()
+            key = endpoint_key(endpoint)
             if key in seen:
                 continue
             seen.add(key)
@@ -182,37 +206,37 @@ def run_rebuild_best(nodes: list[Node], candidate_loader: Callable[[str], str],
                          for endpoint in endpoints]
 
     all_candidates = [candidate for region in REGIONS for candidate in pools[region]]
-    measured: dict[tuple[str, str], BenchmarkResult] = {}
+    measured: dict[tuple[str, tuple[str, int]], BenchmarkResult] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(benchmark, node): (node.region, node.endpoint.lower())
+        futures = {pool.submit(benchmark, node): (node.region, endpoint_key(node.endpoint))
                    for node in all_candidates}
         for future in concurrent.futures.as_completed(futures):
             measured[futures[future]] = future.result()
 
     selected: list[Node] = []
-    used: set[str] = set()
+    used: set[tuple[str, int]] = set()
     region_rows: list[dict] = []
     shortages: dict[str, int] = {}
     for region in REGIONS:
         ranked = sorted(
             pools[region],
-            key=lambda node: (measured[(region, node.endpoint.lower())].rank_key, node.endpoint.lower()),
+            key=lambda node: (measured[(region, endpoint_key(node.endpoint))].rank_key, node.endpoint.lower()),
         )
-        eligible = [node for node in ranked if measured[(region, node.endpoint.lower())].eligible]
+        eligible = [node for node in ranked if measured[(region, endpoint_key(node.endpoint))].eligible]
         chosen: list[Node] = []
         for node in eligible:
-            endpoint_key = node.endpoint.lower()
-            if endpoint_key in used:
+            address_key = endpoint_key(node.endpoint)
+            if address_key in used:
                 continue
             index = RANGES[region].start + len(chosen)
             chosen.append(Node(node.endpoint, f"/region-auto/{region}{index:02d}", region, index))
-            used.add(endpoint_key)
+            used.add(address_key)
             if len(chosen) == 10:
                 break
         selected.extend(chosen)
         if len(chosen) < 10:
             shortages[region] = 10 - len(chosen)
-        chosen_results = [measured[(region, node.endpoint.lower())] for node in chosen]
+        chosen_results = [measured[(region, endpoint_key(node.endpoint))] for node in chosen]
         region_rows.append({
             "region": region,
             "pool_checked": len(pools[region]),
@@ -250,7 +274,7 @@ def _latency_summary(results: list[BenchmarkResult]) -> dict | None:
 def _valid_shape(nodes: list[Node]) -> bool:
     return len(nodes) == 50 and {(n.region, n.index) for n in nodes} == {
         (region, index) for region, values in RANGES.items() for index in values
-    } and len({n.endpoint.lower() for n in nodes}) == 50
+    } and len({endpoint_key(n.endpoint) for n in nodes}) == 50
 
 
 def render_add(nodes: list[Node], node_uuid: str) -> str:
@@ -269,8 +293,26 @@ def render_add(nodes: list[Node], node_uuid: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def post_maintenance(url: str, token: str, add_txt: str, report: dict, timeout: float = 30.0) -> None:
+class PublicationUnconfirmed(RuntimeError):
+    """The client cannot prove whether the maintenance endpoint published the payload."""
+
+
+def post_maintenance(url: str, token: str, add_txt: str, report: dict, timeout: float = 30.0) -> dict:
+    lines = [line for line in add_txt.strip().splitlines() if line]
+    if len(lines) != 50 or not all(line.startswith("vless://") for line in lines):
+        raise ValueError("maintenance payload must contain exactly 50 VLESS lines")
     digest = hashlib.sha256(add_txt.encode()).hexdigest()
-    response = requests.post(url, headers={"Authorization": f"Bearer {token}"},
-                             json={"add_txt": add_txt, "expected_sha256": digest, "report": report}, timeout=timeout)
-    response.raise_for_status()
+    try:
+        response = requests.post(url, headers={"Authorization": f"Bearer {token}"},
+                                 json={"add_txt": add_txt, "expected_sha256": digest, "report": report}, timeout=timeout)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise PublicationUnconfirmed("maintenance endpoint did not confirm publication") from exc
+    try:
+        acknowledgement = response.json()
+    except ValueError as exc:
+        raise PublicationUnconfirmed("maintenance acknowledgement is invalid") from exc
+    if (not isinstance(acknowledgement, dict) or acknowledgement.get("success") is not True
+            or acknowledgement.get("count") != 50 or acknowledgement.get("sha256") != digest):
+        raise PublicationUnconfirmed("maintenance acknowledgement does not match published payload")
+    return acknowledgement

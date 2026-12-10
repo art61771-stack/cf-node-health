@@ -1,6 +1,7 @@
 import unittest
 
 from cf_node_health.manager import run_rebuild_best
+from cf_node_health.parser import endpoint_key
 from cf_node_health.models import BenchmarkResult, Node, REGIONS
 
 UUID = "00000000-0000-0000-0000-000000000000"
@@ -59,7 +60,7 @@ class BenchmarkRankingTests(unittest.TestCase):
         out = run_rebuild_best(current_nodes(), sources(), benchmark, UUID)
         self.assertTrue(out.complete)
         self.assertEqual(list(range(1, 51)), [node.index for node in out.nodes])
-        self.assertEqual(50, len({node.endpoint.lower() for node in out.nodes}))
+        self.assertEqual(50, len({endpoint_key(node.endpoint) for node in out.nodes}))
         self.assertEqual(50, len(out.add_txt.strip().splitlines()))
         self.assertEqual([10] * 5, [row["selected"] for row in out.report["regions"]])
         self.assertTrue(all(row["pool_checked"] == 22 for row in out.report["regions"]))

@@ -1,23 +1,29 @@
 # Private QX VLESS Node Health Manager
 
-A private-repository-oriented GitHub Actions job that checks a fixed 50-node Quantumult X subscription every six hours, retains exactly ten slots for each of HK/TW/SG/US/DE, and publishes a complete replacement file only after the whole set is valid.
+A private-repository-oriented GitHub Actions job that checks a fixed 50-node Quantumult X subscription, retains exactly ten slots for each of HK/TW/SG/US/DE, and publishes a complete replacement file only after the whole set is valid.
 
 ## Safety and behavior
 
-- Ordinary health runs use `17 */6 * * *`. A bounded full-pool rebuild runs daily at `43 3 * * *`; either mode can also be started manually.
+- The current workflow schedules an ordinary health run at `17 21 * * *` UTC (05:17 Asia/Shanghai, once daily). The former scheduled full-pool rebuild is paused; `rebuild_best=true` remains available through manual dispatch.
+- Scheduled health runs deliberately pass `--force-replace-failed`, so they can replace a node after one failed round. A manual run retains the two-consecutive-failure threshold unless `force_replace_failed=true` is explicitly selected.
+
+- GitHub Actions dependencies are pinned to full commit SHAs (with their release tags retained as comments) so a movable tag cannot silently change the workflow's action code.
+- The workflow also supports manual `force_replace_failed` and phone-confirmed `force_slots` overrides. `force_slots` is passed to the shell as an environment variable rather than interpolated into the script.
 - Parses native QX `vless = ...` lines with `password`, `obfs=wss`, `obfs-host`, `obfs-uri`, and `tag`.
 - Requires exactly slots 01–10 HK, 11–20 TW, 21–30 SG, 31–40 US, and 41–50 DE.
-- Ordinary health checks retain the strict checker policy: exactly three complete Google 204 probes and all three must pass. Up to eight nodes are checked concurrently.
+- Ordinary health checks require three successful Google 204 probes and stop immediately on the first failure. Up to eight nodes are checked concurrently.
 - A failed node is retained after its first failed round. Its stable state key is lower-cased `entry endpoint|WebSocket path`. It is eligible for replacement after its second consecutive failed round. A success resets the counter.
 - Manual `force_replace_failed=true` lowers the eligibility threshold for that invocation only; every replacement candidate must still pass its own probe.
 - Candidate lists come from `wanwushequ/cfyxip/random-region/{HK,TW,SG,US,DE}/100.txt`. HK/TW/SG/DE lines must contain HKG/TPE/SIN/FRA respectively. US accepts any listed US source entry because the requested policy is “any US”. Ordinary replacements exclude existing endpoints.
-- Full-pool rebuild (`--rebuild-best` / manual `rebuild_best=true` / daily rebuild schedule) combines current endpoints with source candidates, deduplicates them, and caps each region at 100 entries. It benchmarks with at most 12 workers and exactly three complete WSS + VLESS + inner TLS + Google `HEAD /generate_204` attempts per endpoint (12 seconds maximum per attempt).
+- Full-pool rebuild (`--rebuild-best` / manual `rebuild_best=true`) combines current endpoints with source candidates, deduplicates them, and caps each region at 100 entries. It benchmarks with at most 12 workers and exactly three complete WSS + VLESS + inner TLS + Google `HEAD /generate_204` attempts per endpoint (12 seconds maximum per attempt).
 - Rebuild ordering is stability first (successful attempts descending), then nearest-rank p95/worst latency ascending, then median latency ascending, with endpoint text only as a deterministic final tie-break. Only 3/3 results are eligible. The top ten unique endpoints per region are assigned fixed slots 01–50, with no endpoint duplicated globally.
 - Generated paths are `/region-auto/{region}{index}`, for example `/region-auto/HK01`.
-- The maintenance endpoint receives JSON `{add_txt, expected_sha256, report}` using `Authorization: Bearer ...`.
-- If any ordinary slot cannot be filled, or any rebuild region has fewer than ten eligible globally unique endpoints, no maintenance POST occurs and the workflow fails closed. State/status are written locally by the process, but because the run exits nonzero the later workflow commit step does not execute.
+- The maintenance endpoint receives JSON `{add_txt, expected_sha256, report}` using `Authorization: Bearer ...`. The client accepts a publication only after HTTP success and a JSON acknowledgement of `{success: true, count: 50, sha256: <matching digest>}`; a missing or mismatched acknowledgement leaves local health state unchanged.
+- If any ordinary slot cannot be filled, or any rebuild region has fewer than ten eligible globally unique endpoints, no maintenance POST occurs. The incomplete-run status is written locally for diagnostics; the persisted failure/rejection state is not advanced. GitHub Actions does not commit files when the process exits nonzero.
+- `expected_sha256` is checked as payload integrity by the archived maintenance implementation; it is not an idempotency key. POSTs are not automatically retried. A timeout, server error, or missing/mismatched acknowledgement can occur after the server has made a change—reconcile the server's current configuration and digest before rerunning.
 - Rebuild reports are anonymous: per-region `pool_checked`, `eligible`, `selected`, and aggregate selected latency statistics only. Endpoint strings, full URIs, and UUIDs are never included; the complete candidate/selected lists remain in process memory only.
 - Console output contains aggregate counts and anonymous region/index only. It never intentionally logs subscription content, UUIDs, full node URIs, maintenance token, or candidate endpoint credentials.
+- The concurrency group queues overlapping scheduled/manual runs instead of cancelling the active run. The checkout is full-depth because the last step commits and pushes only anonymous state/status files.
 
 ## Required repository secrets
 
@@ -28,7 +34,7 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 | `MAINT_URL` | Protected Pages maintenance endpoint |
 | `MAINT_TOKEN` | Bearer token accepted by that endpoint |
 
-The repository may be public: node UUID, subscription URL, maintenance URL/token remain Actions Secrets. Only anonymous slot failure counters and aggregate status are committed. Full node URIs and generated `ADD.txt` exist only in workflow memory and are sent directly to the protected Pages endpoint. `GITHUB_TOKEN` is limited to `contents: write`.
+The repository may be public, but node UUID, subscription URL, maintenance URL/token remain Actions Secrets. Only anonymous slot failure counters, rejected endpoint hashes, and aggregate status are committed. The endpoint hashes are pseudonymous fingerprints, not a guarantee of anonymization (a small or known candidate pool can make them guessable); keep the repository private if that history is sensitive. Full node URIs and generated `ADD.txt` exist only in workflow memory and are sent directly to the protected Pages endpoint. `GITHUB_TOKEN` is limited to `contents: write`.
 
 ## Probe details
 
