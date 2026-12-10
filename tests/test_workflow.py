@@ -3,6 +3,19 @@ from pathlib import Path
 
 
 class WorkflowInputSafetyTests(unittest.TestCase):
+    def test_manual_preflight_is_read_only_and_has_only_subscription_secret(self):
+        workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "preflight.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("SUBSCRIPTION_URL: ${{ secrets.SUBSCRIPTION_URL }}", workflow)
+        self.assertNotIn("NODE_UUID", workflow)
+        self.assertNotIn("MAINT_URL", workflow)
+        self.assertNotIn("MAINT_TOKEN", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertIn("cf-node-health --preflight-only", workflow)
+
     def test_pull_request_validation_is_read_only_and_never_uses_secrets(self):
         workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "validate.yml").read_text(
             encoding="utf-8"

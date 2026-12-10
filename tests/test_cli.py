@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cf_node_health import cli
+from cf_node_health.models import Node, REGIONS
 from cf_node_health.parser import InputValidationError
 
 
@@ -68,6 +69,27 @@ class CliCommitOrderingTests(unittest.TestCase):
         self.assertIn("Check the remote configuration/digest before rerunning.", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual('{"old":"status"}\n', self.status.read_text(encoding="utf-8"))
+
+    def test_preflight_only_reads_subscription_and_state_without_checks_or_writes(self):
+        nodes = [Node(f"edge-{i}.example:443", f"/path/{i}", region, i)
+                 for group, region in enumerate(REGIONS)
+                 for i in range(group * 10 + 1, group * 10 + 11)]
+        self.state.write_text('{"failures":{"HK:01":1},"rejected":[]}', encoding="utf-8")
+        cli.parse_qx.return_value = nodes
+        output = io.StringIO()
+        with patch.object(cli, "_secret", wraps=cli._secret) as secret:
+            with patch.object(cli, "VlessChecker") as checker:
+                with patch.object(cli, "run_manager") as manager:
+                    with patch.object(cli, "run_rebuild_best") as rebuild:
+                        with patch.object(cli, "post_maintenance") as post:
+                            with patch.object(cli, "_write_json") as write_json:
+                                with contextlib.redirect_stdout(output):
+                                    self.assertEqual(0, cli.main(self.args() + ["--preflight-only"]))
+        self.assertEqual([("SUBSCRIPTION_URL",)], [call.args for call in secret.call_args_list])
+        self.assertIn("Preflight passed: nodes=50 fixed_slots=valid state_failure_slots=1 rejected_hashes=0", output.getvalue())
+        for mock in (checker, manager, rebuild, post, write_json):
+            mock.assert_not_called()
+        self.assertEqual('{"failures":{"HK:01":1},"rejected":[]}', self.state.read_text(encoding="utf-8"))
 
     def test_subscription_parse_failure_reports_safe_stage_and_code(self):
         cli.parse_qx.side_effect = InputValidationError("endpoint_invalid")
