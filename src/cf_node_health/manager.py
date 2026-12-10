@@ -180,7 +180,8 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
                 replacement_rows.append({"region": region, "index": old.index, "replaced": True})
 
     final_nodes = [replacements.get(node.index, node) for node in nodes]
-    complete = not shortages and _valid_shape(final_nodes)
+    shape_valid = _valid_shape(final_nodes, require_unique_endpoints=False)
+    complete = not shortages and shape_valid
     clean_keys = {slot_key(node) for node in final_nodes}
     clean_failures = {key: failures.get(key, 0) for key in sorted(clean_keys)}
     report = {
@@ -188,6 +189,8 @@ def run_manager(nodes: list[Node], state: dict, checker: Callable[[Node], CheckR
         "healthy": sum(1 for row in check_rows if row["ok"]),
         "failed": sum(1 for row in check_rows if not row["ok"]),
         "replaced": sum(1 for row in replacement_rows if row["replaced"]),
+        "slots": len(final_nodes),
+        "shape_valid": shape_valid,
         "checks": check_rows,
         "replacements": replacement_rows,
         "shortages": shortages,
@@ -291,10 +294,14 @@ def _latency_summary(results: list[BenchmarkResult]) -> dict | None:
     }
 
 
-def _valid_shape(nodes: list[Node]) -> bool:
-    return len(nodes) == 50 and {(n.region, n.index) for n in nodes} == {
+def _valid_shape(nodes: list[Node], require_unique_endpoints: bool = True) -> bool:
+    if len(nodes) != 50 or {(n.region, n.index) for n in nodes} != {
         (region, index) for region, values in RANGES.items() for index in values
-    } and len({endpoint_key(n.endpoint) for n in nodes}) == 50
+    }:
+        return False
+    if len({(endpoint_key(n.endpoint), n.path) for n in nodes}) != 50:
+        return False
+    return not require_unique_endpoints or len({endpoint_key(n.endpoint) for n in nodes}) == 50
 
 
 def render_add(nodes: list[Node], node_uuid: str) -> str:

@@ -41,6 +41,18 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(1, state["failures"]["HK:01"])
         self.assertEqual([legacy], state["rejected"])
 
+    def test_ordinary_health_accepts_shared_entry_with_distinct_paths(self):
+        original = nodes()
+        original[1] = Node(original[0].endpoint, "/old/2", "HK", 2)
+        out = run_manager(original, {"failures": {}}, lambda node: CheckResult(True),
+                          lambda region: "", UUID)
+        self.assertTrue(out.complete)
+        self.assertTrue(out.report["shape_valid"])
+        self.assertEqual(50, out.report["slots"])
+        self.assertEqual(50, len(out.add_txt.strip().splitlines()))
+        self.assertEqual(49, len({node.endpoint.lower() for node in out.nodes}))
+        self.assertEqual(50, len({(node.endpoint.lower(), node.path) for node in out.nodes}))
+
     def test_two_round_replacement_and_shape(self):
         original = nodes()
         bad_key = "HK:01"

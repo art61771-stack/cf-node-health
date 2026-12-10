@@ -13,7 +13,7 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 - The workflow also supports manual `force_replace_failed` and phone-confirmed `force_slots` overrides. `force_slots` is passed to the shell as an environment variable rather than interpolated into the script.
 - Parses native QX `vless = ...` lines with `password`, `obfs=wss`, `obfs-host`, `obfs-uri`, and `tag`.
 - Requires exactly slots 01–10 HK, 11–20 TW, 21–30 SG, 31–40 US, and 41–50 DE.
-- Ordinary health checks require three successful Google 204 probes and stop immediately on the first failure. Up to eight nodes are checked concurrently.
+- Ordinary health checks require three successful Google 204 probes and stop immediately on the first failure. Up to eight nodes are checked concurrently. A subscription may use one entry endpoint for multiple logical nodes when their WebSocket paths differ; the logical identity is `entry endpoint + WebSocket path`.
 - A failed node is retained after its first failed round. Its stable state key is lower-cased `entry endpoint|WebSocket path`. It is eligible for replacement after its second consecutive failed round. A success resets the counter.
 - Manual `force_replace_failed=true` lowers the eligibility threshold for that invocation only; every replacement candidate must still pass its own probe.
 - Candidate lists come from `wanwushequ/cfyxip/random-region/{HK,TW,SG,US,DE}/100.txt`. HK/TW/SG/DE lines must contain HKG/TPE/SIN/FRA respectively. US accepts any listed US source entry because the requested policy is “any US”. Ordinary replacements exclude existing endpoints.

@@ -82,9 +82,28 @@ def main(argv: list[str] | None = None) -> int:
         if not outcome.complete:
             stage = "incomplete_status_write"
             _write_json(status_path, outcome.report)
-            print("Health run incomplete: one or more anonymous region slots could not be filled.", file=sys.stderr)
-            for region, count in sorted(outcome.report["shortages"].items()):
-                print(f"- {region}: {count} slot(s)", file=sys.stderr)
+            if args.rebuild_best:
+                print("Health run incomplete: mode=rebuild_best; required regional selections not filled.", file=sys.stderr)
+                for row in outcome.report.get("regions", []):
+                    if row.get("selected") != 10:
+                        print(f"- {row['region']}: selected={row['selected']} eligible={row['eligible']}", file=sys.stderr)
+            else:
+                failed_slots = [f"{row['region']}:{row['index']:02d}" for row in outcome.report.get("checks", [])
+                                if not row.get("ok")]
+                print(
+                    "Health run incomplete: mode=ordinary "
+                    f"slots={outcome.report.get('slots', 0)} "
+                    f"healthy={outcome.report.get('healthy', 0)} "
+                    f"failed={outcome.report.get('failed', 0)} "
+                    f"replaced={outcome.report.get('replaced', 0)} "
+                    f"shape_valid={outcome.report.get('shape_valid', False)} "
+                    "publication_ack=not_received.",
+                    file=sys.stderr,
+                )
+                if failed_slots:
+                    print("failed_slots=" + ",".join(failed_slots), file=sys.stderr)
+            for region, count in sorted(outcome.report.get("shortages", {}).items()):
+                print(f"- {region}: {count} unfilled replacement slot(s)", file=sys.stderr)
             return 2
         # The maintenance endpoint is the authoritative published configuration.
         # Do not advance local failure/rejection state unless its POST succeeds.

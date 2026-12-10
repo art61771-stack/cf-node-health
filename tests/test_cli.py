@@ -141,10 +141,19 @@ class CliCommitOrderingTests(unittest.TestCase):
 
     def test_incomplete_run_keeps_state_and_skips_post(self):
         self.outcome.complete = False
-        self.outcome.report = {"complete": False, "shortages": {"HK": 1}}
+        self.outcome.report = {
+            "complete": False, "shortages": {}, "slots": 50, "healthy": 0, "failed": 50,
+            "replaced": 0, "shape_valid": False,
+            "checks": [{"region": "HK", "index": 1, "ok": False}],
+        }
+        output = io.StringIO()
         with patch.object(cli, "post_maintenance") as post:
-            self.assertEqual(2, cli.main(self.args()))
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(2, cli.main(self.args()))
         post.assert_not_called()
+        self.assertIn("slots=50 healthy=0 failed=50 replaced=0 shape_valid=False publication_ack=not_received", output.getvalue())
+        self.assertIn("failed_slots=HK:01", output.getvalue())
+        self.assertNotIn("endpoint", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual(self.outcome.report, json.loads(self.status.read_text(encoding="utf-8")))
 
