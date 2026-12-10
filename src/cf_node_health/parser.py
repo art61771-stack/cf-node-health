@@ -17,6 +17,16 @@ _REGION_WORDS = {
 }
 
 
+class InputValidationError(ValueError):
+    """A safe, stable validation code that never includes rejected input."""
+
+    def __init__(self, code: str) -> None:
+        if not re.fullmatch(r"[a-z0-9_]{1,48}", code):
+            raise ValueError("invalid internal validation code")
+        self.code = code
+        super().__init__(code)
+
+
 def _region_and_index(tag: str) -> tuple[str, int]:
     lower = f" {tag.lower()} "
     region = next((r for r, words in _REGION_WORDS.items() if any(w in lower for w in words)), "")
@@ -27,9 +37,9 @@ def _region_and_index(tag: str) -> tuple[str, int]:
     if not region and index:
         region = next((r for r, values in RANGES.items() if index in values), "")
     if region and not index:
-        raise ValueError(f"tag lacks index for region {region}")
+        raise InputValidationError("tag_missing_index")
     if not region or index not in RANGES[region]:
-        raise ValueError("tag cannot be mapped to required region/index")
+        raise InputValidationError("tag_slot_invalid")
     return region, index
 
 
@@ -41,38 +51,41 @@ def parse_qx(text: str) -> list[Node]:
             continue
         parts = _FIELDS.split(line)
         endpoint = parts[0].split("=", 1)[1].strip()
-        split_endpoint(endpoint)  # Reject malformed hosts/ports before any network probe.
+        try:
+            split_endpoint(endpoint)  # Reject malformed hosts/ports before any network probe.
+        except ValueError:
+            raise InputValidationError("endpoint_invalid") from None
         fields: dict[str, str] = {}
         for part in parts[1:]:
             if not part:
                 continue
             if "=" not in part:
-                raise ValueError("malformed QX field")
+                raise InputValidationError("field_malformed")
             key, value = part.split("=", 1)
             key, value = key.strip().lower(), value.strip()
             if not key or key in fields:
-                raise ValueError("duplicate or empty QX field")
+                raise InputValidationError("field_duplicate_or_empty")
             fields[key] = value
         if fields.get("obfs", "").lower() != "wss":
-            raise ValueError("all managed nodes must use obfs=wss")
+            raise InputValidationError("obfs_unsupported")
         for required in ("password", "obfs-host", "obfs-uri", "tag"):
             if not fields.get(required):
-                raise ValueError(f"missing QX field: {required}")
+                raise InputValidationError(f"field_missing_{required.replace('-', '_')}")
         path = fields["obfs-uri"]
         if ("#" in path or not path.startswith("/") or
                 any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7f for char in path)):
-            raise ValueError("invalid websocket path")
+            raise InputValidationError("websocket_path_invalid")
         region, index = _region_and_index(fields["tag"])
         nodes.append(Node(endpoint, path, region, index, fields["tag"]))
     if len(nodes) != 50:
-        raise ValueError(f"subscription must contain exactly 50 VLESS nodes, got {len(nodes)}")
+        raise InputValidationError("subscription_node_count_invalid")
     expected = {(region, index) for region, values in RANGES.items() for index in values}
     actual = {(n.region, n.index) for n in nodes}
     endpoint_keys = {endpoint_key(node.endpoint) for node in nodes}
     if actual != expected or len(actual) != len(nodes):
-        raise ValueError("subscription must contain every required region/index exactly once")
+        raise InputValidationError("subscription_slots_invalid")
     if len(endpoint_keys) != len(nodes):
-        raise ValueError("subscription endpoints must be globally unique")
+        raise InputValidationError("subscription_endpoint_duplicate")
     return sorted(nodes, key=lambda n: n.index)
 
 

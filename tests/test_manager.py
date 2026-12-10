@@ -4,7 +4,8 @@ import random
 import unittest
 from unittest.mock import Mock, patch
 
-from cf_node_health.manager import PublicationUnconfirmed, parse_candidates, post_maintenance, run_manager
+from cf_node_health.manager import (PublicationUnconfirmed, StateValidationError,
+                                    load_state, parse_candidates, post_maintenance, run_manager)
 from cf_node_health.models import CheckResult, Node, REGIONS
 
 UUID = "00000000-0000-0000-0000-000000000000"
@@ -18,6 +19,28 @@ def nodes():
 
 
 class ManagerTests(unittest.TestCase):
+    def test_load_state_reports_only_safe_validation_codes(self):
+        cases = [
+            ("not-json-secret-marker", "state_json_invalid"),
+            ("[]", "state_object_invalid"),
+            ('{"failures": [], "rejected": []}', "state_shape_invalid"),
+            ('{"failures": {"HK:01": "secret-marker"}, "rejected": []}',
+             "state_failure_counter_invalid"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaises(StateValidationError) as raised:
+                    load_state(payload)
+                self.assertEqual(expected, raised.exception.code)
+                self.assertNotIn("secret-marker", str(raised.exception))
+
+    def test_legacy_state_is_normalized_without_dropping_valid_hashes(self):
+        legacy = hashlib.sha256(b"old-endpoint:443").hexdigest()
+        state = load_state(json.dumps({"version": 1, "failures": {"HK:01": "1"}, "rejected": [legacy]}))
+        self.assertEqual(2, state["version"])
+        self.assertEqual(1, state["failures"]["HK:01"])
+        self.assertEqual([legacy], state["rejected"])
+
     def test_two_round_replacement_and_shape(self):
         original = nodes()
         bad_key = "HK:01"

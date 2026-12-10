@@ -24,6 +24,7 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 - `expected_sha256` is checked as payload integrity by the archived maintenance implementation; it is not an idempotency key. POSTs are not automatically retried. A timeout, server error, or missing/mismatched acknowledgement can occur after the server has made a change—reconcile the server's current configuration and digest before rerunning.
 - Rebuild reports are anonymous: per-region `pool_checked`, `eligible`, `selected`, and aggregate selected latency statistics only. Endpoint strings, full URIs, and UUIDs are never included; the complete candidate/selected lists remain in process memory only.
 - Console output contains aggregate counts and anonymous region/index only. It never intentionally logs subscription content, UUIDs, full node URIs, maintenance token, or candidate endpoint credentials.
+- On failure, the CLI reports a fixed processing stage and, for known input-validation failures, a stable non-sensitive error code. It never prints exception text or rejected input; this helps distinguish parse/state/check/publish/persist failures without exposing subscription data.
 - The concurrency group queues overlapping scheduled/manual runs instead of cancelling the active run. The checkout is full-depth because the last step commits and pushes only anonymous state/status files.
 
 ## Required repository secrets

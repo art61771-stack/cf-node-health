@@ -45,7 +45,7 @@ class ParserTests(unittest.TestCase):
                     f"vless = {host}:443, password=00000000-0000-0000-0000-000000000000, "
                     f"obfs=wss, obfs-host=quiet-meadow-pages-qx.pages.dev, obfs-uri=/old/{index}, tag={labels[region]} {index:02d}"
                 )
-        with self.assertRaisesRegex(ValueError, "globally unique"):
+        with self.assertRaisesRegex(ValueError, "subscription_endpoint_duplicate"):
             parse_qx("\n".join(lines))
 
     def test_rejects_duplicate_and_malformed_fields(self):
@@ -59,10 +59,10 @@ class ParserTests(unittest.TestCase):
                     f"obfs-host=host.example, obfs-uri=/old/{index}, tag={labels[region]} {index:02d}"
                 )
         lines[0] += ", obfs=wss"
-        with self.assertRaisesRegex(ValueError, "duplicate"):
+        with self.assertRaisesRegex(ValueError, "field_duplicate_or_empty"):
             parse_qx("\n".join(lines))
         lines[0] = lines[0].removesuffix(", obfs=wss").replace(", obfs=wss, obfs-host", ", malformed, obfs-host")
-        with self.assertRaisesRegex(ValueError, "malformed"):
+        with self.assertRaisesRegex(ValueError, "field_malformed"):
             parse_qx("\n".join(lines))
 
     def test_rejects_invalid_websocket_path(self):
@@ -75,8 +75,22 @@ class ParserTests(unittest.TestCase):
                     f"vless = edge-{index}.example.com:443, password=uuid, obfs=wss, "
                     f"obfs-host=host.example, obfs-uri={path}, tag={labels[region]} {index:02d}"
                 )
-        with self.assertRaisesRegex(ValueError, "websocket path"):
+        with self.assertRaisesRegex(ValueError, "websocket_path_invalid"):
             parse_qx("\n".join(lines))
+
+    def test_parser_reports_safe_endpoint_code_without_echoing_input(self):
+        labels = {"HK": "香港", "TW": "台湾", "SG": "新加坡", "US": "美国", "DE": "德国"}
+        lines = []
+        for block, region in enumerate(("HK", "TW", "SG", "US", "DE")):
+            for index in range(block * 10 + 1, block * 10 + 11):
+                endpoint = "private-host.invalid:abc-secret-marker" if index == 1 else f"edge-{index}.example.com:443"
+                lines.append(
+                    f"vless = {endpoint}, password=uuid, obfs=wss, obfs-host=host.example, "
+                    f"obfs-uri=/old/{index}, tag={labels[region]} {index:02d}"
+                )
+        with self.assertRaisesRegex(ValueError, "endpoint_invalid") as raised:
+            parse_qx("\n".join(lines))
+        self.assertNotIn("secret-marker", str(raised.exception))
 
     def test_endpoint_normalization(self):
         from cf_node_health.parser import endpoint_key
@@ -93,7 +107,7 @@ class ParserTests(unittest.TestCase):
                     f"vless = edge-{index}.example.com:443, password=uuid, obfs=wss, "
                     f"obfs-host=host.example, obfs-uri={path}, tag={labels[region]} {index:02d}"
                 )
-        with self.assertRaisesRegex(ValueError, "websocket path"):
+        with self.assertRaisesRegex(ValueError, "websocket_path_invalid"):
             parse_qx("\n".join(lines))
 
     def test_endpoint_split_ipv6(self):
