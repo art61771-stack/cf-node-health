@@ -4,10 +4,11 @@ import random
 import unittest
 from unittest.mock import Mock, patch
 
-from cf_node_health.manager import parse_candidates, post_maintenance, run_manager
+from cf_node_health.manager import PublicationUnconfirmed, parse_candidates, post_maintenance, run_manager
 from cf_node_health.models import CheckResult, Node, REGIONS
 
 UUID = "00000000-0000-0000-0000-000000000000"
+ADD_TXT = "".join(f"vless://node-{index:02d}\n" for index in range(1, 51))
 
 
 def nodes():
@@ -106,16 +107,71 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(["1.1.1.1:443"], values)
         self.assertEqual(["1.1.1.1:443", "2.2.2.2:443"], parse_candidates("1.1.1.1 HKG\n2.2.2.2 LAX", "US"))
 
+    def test_candidate_dedupes_normalized_addresses(self):
+        values = parse_candidates("[2001:0db8::1]:443 HKG\n[2001:db8::1]:443 HKG", "HK")
+        self.assertEqual(["[2001:0db8::1]:443"], values)
+        values = parse_candidates("edge.example.com:443 HKG\nEDGE.EXAMPLE.COM.:443 HKG", "HK")
+        self.assertEqual(["edge.example.com:443"], values)
+
+    def test_legacy_rejected_hash_remains_compatible(self):
+        original = nodes()
+        legacy_hash = hashlib.sha256(b"198.51.100.9:443").hexdigest()
+        state = {"failures": {"HK:01": 1}, "rejected": [legacy_hash]}
+
+        def loader(region):
+            return "198.51.100.9:443 HKG\n198.51.100.10:443 HKG"
+
+        out = run_manager(original, state,
+                          lambda node: CheckResult(not node.endpoint.startswith("old-1.")),
+                          loader, UUID, rng=random.Random(1))
+        self.assertEqual("198.51.100.10:443", out.nodes[0].endpoint)
+        self.assertIn(legacy_hash, out.state["rejected"])
+        self.assertEqual(3, len(out.state["rejected"]))
+
     @patch("cf_node_health.manager.requests.post")
-    def test_maintenance_payload(self, request):
+    def test_maintenance_rejects_incomplete_payload_before_network(self, request):
+        with self.assertRaisesRegex(ValueError, "exactly 50 VLESS"):
+            post_maintenance("https://maintenance.invalid", "secret", "vless://only-one\\n", {"complete": True})
+        request.assert_not_called()
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_payload_and_acknowledgement(self, request):
         response = Mock()
         response.raise_for_status.return_value = None
+        digest = hashlib.sha256(ADD_TXT.encode()).hexdigest()
+        response.json.return_value = {"success": True, "count": 50, "sha256": digest}
         request.return_value = response
-        post_maintenance("https://maintenance.invalid", "secret", "abc\n", {"complete": True})
+        acknowledgement = post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual(digest, acknowledgement["sha256"])
         payload = request.call_args.kwargs["json"]
-        self.assertEqual(hashlib.sha256(b"abc\n").hexdigest(), payload["expected_sha256"])
+        self.assertEqual(digest, payload["expected_sha256"])
         self.assertEqual("Bearer secret", request.call_args.kwargs["headers"]["Authorization"])
 
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_rejects_unconfirmed_payload(self, request):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"success": True, "count": 50, "sha256": "0" * 64}
+        request.return_value = response
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_transport_failure_is_not_retried(self, request):
+        import requests
+        request.side_effect = requests.Timeout("synthetic timeout")
+        with self.assertRaises(PublicationUnconfirmed):
+            post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual(1, request.call_count)
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_rejects_non_json_acknowledgement(self, request):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.side_effect = ValueError("invalid JSON")
+        request.return_value = response
+        with self.assertRaisesRegex(RuntimeError, "acknowledgement is invalid"):
+            post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
 
 if __name__ == "__main__":
     unittest.main()
