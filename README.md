@@ -5,6 +5,7 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 ## Safety and behavior
 
 - The current workflow schedules an ordinary health run at `17 21 * * *` UTC (05:17 Asia/Shanghai, once daily). The former scheduled full-pool rebuild is paused; `rebuild_best=true` remains available through manual dispatch.
+- Pull requests and pushes to `main` run a separate read-only validation workflow (tests, compile, dependency check, wheel build); it has no secrets and never invokes the health manager.
 - Scheduled health runs deliberately pass `--force-replace-failed`, so they can replace a node after one failed round. A manual run retains the two-consecutive-failure threshold unless `force_replace_failed=true` is explicitly selected.
 
 - GitHub Actions dependencies are pinned to full commit SHAs (with their release tags retained as comments) so a movable tag cannot silently change the workflow's action code.

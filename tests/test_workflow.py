@@ -3,6 +3,18 @@ from pathlib import Path
 
 
 class WorkflowInputSafetyTests(unittest.TestCase):
+    def test_pull_request_validation_is_read_only_and_never_uses_secrets(self):
+        workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "validate.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("pull_request:", workflow)
+        self.assertIn("branches: [main]", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("cf-node-health", workflow)
+        self.assertIn("actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+
     def test_actions_are_pinned_to_verified_full_commit_shas(self):
         workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "health.yml").read_text(
             encoding="utf-8"
