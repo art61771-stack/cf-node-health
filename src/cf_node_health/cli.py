@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -32,32 +33,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", default="data/state.json")
     parser.add_argument("--status", default="data/status.json")
     args = parser.parse_args(argv)
+    stage = "path_validation"
+    publication_ack = "not_received"
     try:
         state_path = Path(args.state)
         status_path = Path(args.status)
         if state_path.resolve() == status_path.resolve():
             raise ValueError("state and status paths must differ")
+        stage = "secret_loading"
         subscription_url = _secret("SUBSCRIPTION_URL")
         node_uuid = _secret("NODE_UUID")
         maintenance_url = _secret("MAINT_URL")
         maintenance_token = _secret("MAINT_TOKEN")
-        nodes = parse_qx(fetch_text(subscription_url))
+        stage = "subscription_fetch"
+        subscription_text = fetch_text(subscription_url)
+        stage = "subscription_parse"
+        nodes = parse_qx(subscription_text)
+        stage = "state_load"
         state = load_state(state_path.read_text() if state_path.exists() else None)
         checker = VlessChecker(node_uuid)
         if args.rebuild_best:
+            stage = "rebuild_checks"
             outcome = run_rebuild_best(
                 nodes, lambda region: fetch_text(CANDIDATE_URL.format(region=region)),
                 checker.benchmark, node_uuid, args.rebuild_workers, args.pool_limit,
             )
         else:
+            stage = "dispatch_input_validation"
             force_slots = {x.strip().upper() for x in args.force_slots.split(",") if x.strip()}
             valid_force_slots = {f"{region}:{index:02d}" for region, slots in RANGES.items() for index in slots}
             if not force_slots <= valid_force_slots:
                 raise ValueError("invalid force slot")
+            stage = "node_health_checks"
             outcome = run_manager(nodes, state, checker.check,
                                   lambda region: fetch_text(CANDIDATE_URL.format(region=region)),
                                   node_uuid, args.force_replace_failed, force_slots=force_slots)
         if not outcome.complete:
+            stage = "incomplete_status_write"
             _write_json(status_path, outcome.report)
             print("Health run incomplete: one or more anonymous region slots could not be filled.", file=sys.stderr)
             for region, count in sorted(outcome.report["shortages"].items()):
@@ -65,9 +77,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         # The maintenance endpoint is the authoritative published configuration.
         # Do not advance local failure/rejection state unless its POST succeeds.
+        stage = "maintenance_publication"
         post_maintenance(maintenance_url, maintenance_token, outcome.add_txt, outcome.report)
+        publication_ack = "confirmed"
+        stage = "state_persistence"
         _write_json(state_path, outcome.state)
+        stage = "status_persistence"
         _write_json(status_path, outcome.report)
+        stage = "success_reporting"
         if args.rebuild_best:
             print("Full-pool rebuild complete: " + ", ".join(
                 f"{row['region']} checked={row['pool_checked']} eligible={row['eligible']} selected={row['selected']}"
@@ -79,11 +96,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"- {row['region']}/{row['index']:02d}: " + ("replaced" if row["replaced"] else "unfilled"))
         return 0
     except PublicationUnconfirmed:
-        print("Publication status is unconfirmed. Check the remote configuration/digest before rerunning.",
+        print(f"Publication status is unconfirmed at stage={stage} publication_ack=unconfirmed. Check the remote configuration/digest before rerunning.",
               file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f"Health run failed safely: {type(exc).__name__}. See implementation/tests; sensitive details suppressed.", file=sys.stderr)
+        code = getattr(exc, "code", None)
+        safe_code = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,48}", code) else None
+        suffix = f" code={safe_code}" if safe_code else ""
+        print(f"Health run failed safely at stage={stage} publication_ack={publication_ack}: {type(exc).__name__}{suffix}.", file=sys.stderr)
         return 1
 
 

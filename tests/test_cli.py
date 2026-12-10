@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cf_node_health import cli
+from cf_node_health.parser import InputValidationError
 
 
 class CliCommitOrderingTests(unittest.TestCase):
@@ -49,8 +50,12 @@ class CliCommitOrderingTests(unittest.TestCase):
         return ["--state", str(self.state), "--status", str(self.status)]
 
     def test_post_failure_does_not_advance_state_or_status(self):
-        with patch.object(cli, "post_maintenance", side_effect=RuntimeError("network failure")):
-            self.assertEqual(1, cli.main(self.args()))
+        output = io.StringIO()
+        with patch.object(cli, "post_maintenance", side_effect=RuntimeError("secret marker must not leak")):
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(1, cli.main(self.args()))
+        self.assertIn("stage=maintenance_publication publication_ack=not_received: RuntimeError", output.getvalue())
+        self.assertNotIn("secret marker", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual('{"old":"status"}\n', self.status.read_text(encoding="utf-8"))
 
@@ -59,9 +64,21 @@ class CliCommitOrderingTests(unittest.TestCase):
         with patch.object(cli, "post_maintenance", side_effect=cli.PublicationUnconfirmed("opaque")):
             with contextlib.redirect_stderr(output):
                 self.assertEqual(1, cli.main(self.args()))
+        self.assertIn("Publication status is unconfirmed at stage=maintenance_publication publication_ack=unconfirmed.", output.getvalue())
         self.assertIn("Check the remote configuration/digest before rerunning.", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual('{"old":"status"}\n', self.status.read_text(encoding="utf-8"))
+
+    def test_subscription_parse_failure_reports_safe_stage_and_code(self):
+        cli.parse_qx.side_effect = InputValidationError("endpoint_invalid")
+        output = io.StringIO()
+        with patch.object(cli, "post_maintenance") as post:
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(1, cli.main(self.args()))
+        self.assertIn("stage=subscription_parse publication_ack=not_received: InputValidationError code=endpoint_invalid", output.getvalue())
+        self.assertNotIn("subscription.invalid", output.getvalue())
+        post.assert_not_called()
+        self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
 
     def test_success_publishes_before_persisting_state(self):
         with patch.object(cli, "post_maintenance") as post:
@@ -69,6 +86,24 @@ class CliCommitOrderingTests(unittest.TestCase):
         post.assert_called_once()
         self.assertEqual(self.outcome.state, json.loads(self.state.read_text(encoding="utf-8")))
         self.assertEqual(self.outcome.report, json.loads(self.status.read_text(encoding="utf-8")))
+
+    def test_state_load_failure_reports_safe_stage_and_code(self):
+        self.state.write_text('{"failures":{"HK:01":"secret-marker"},"rejected":[]}', encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual(1, cli.main(self.args()))
+        self.assertIn("stage=state_load publication_ack=not_received: StateValidationError code=state_failure_counter_invalid", output.getvalue())
+        self.assertNotIn("secret-marker", output.getvalue())
+
+    def test_state_persistence_failure_is_labeled_after_confirmed_publication(self):
+        output = io.StringIO()
+        with patch.object(cli, "post_maintenance") as post:
+            with patch.object(cli, "_write_json", side_effect=OSError("private local path")):
+                with contextlib.redirect_stderr(output):
+                    self.assertEqual(1, cli.main(self.args()))
+        post.assert_called_once()
+        self.assertIn("stage=state_persistence publication_ack=confirmed: OSError", output.getvalue())
+        self.assertNotIn("private local path", output.getvalue())
 
     def test_same_state_and_status_path_is_rejected_before_fetch(self):
         with patch.object(cli, "fetch_text") as fetch:

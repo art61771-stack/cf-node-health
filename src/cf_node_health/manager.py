@@ -14,7 +14,7 @@ from typing import Callable, Iterable
 import requests
 
 from .models import BenchmarkResult, CheckResult, Node, REGIONS, REGION_COLO, REGION_LABEL, RANGES
-from .parser import endpoint_key
+from .parser import InputValidationError, endpoint_key
 
 CANDIDATE_URL = "https://raw.githubusercontent.com/wanwushequ/cfyxip/main/random-region/{region}/100.txt"
 _ENDPOINT_RE = re.compile(r"(?<![\w.-])(\[[0-9a-fA-F:]+\]|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?")
@@ -43,17 +43,37 @@ def fetch_text(url: str, timeout: float = 20.0) -> str:
     return response.text
 
 
+class StateValidationError(ValueError):
+    """A stable state-file validation code without echoing file contents."""
+
+    def __init__(self, code: str) -> None:
+        if not re.fullmatch(r"state_[a-z0-9_]{1,40}", code):
+            raise ValueError("invalid internal state error code")
+        self.code = code
+        super().__init__(code)
+
+
 def load_state(text: str | None) -> dict:
     if not text:
         return {"version": 2, "failures": {}, "rejected": []}
-    state = json.loads(text)
+    try:
+        state = json.loads(text)
+    except json.JSONDecodeError:
+        raise StateValidationError("state_json_invalid") from None
+    if not isinstance(state, dict):
+        raise StateValidationError("state_object_invalid")
     failures = state.get("failures", {})
     rejected = state.get("rejected", [])
     if not isinstance(failures, dict) or not isinstance(rejected, list):
-        raise ValueError("invalid state")
+        raise StateValidationError("state_shape_invalid")
+    clean_failures: dict[str, int] = {}
+    for key, value in failures.items():
+        try:
+            clean_failures[str(key)] = max(0, int(value))
+        except (TypeError, ValueError, OverflowError):
+            raise StateValidationError("state_failure_counter_invalid") from None
     clean_rejected = sorted({str(x).lower() for x in rejected if re.fullmatch(r"[0-9a-f]{64}", str(x).lower())})
-    return {"version": 2, "failures": {str(k): max(0, int(v)) for k, v in failures.items()},
-            "rejected": clean_rejected}
+    return {"version": 2, "failures": clean_failures, "rejected": clean_rejected}
 
 
 def parse_candidates(text: str, region: str) -> list[str]:
@@ -284,7 +304,7 @@ def render_add(nodes: list[Node], node_uuid: str) -> str:
         label = f"{REGION_LABEL[node.region]} {node.index:02d}"
         canonical_path = node.path
         if not canonical_path.startswith('/') or '\r' in canonical_path or '\n' in canonical_path:
-            raise ValueError('invalid websocket path')
+            raise InputValidationError("render_websocket_path_invalid")
         query = urllib.parse.urlencode({
             "encryption": "none", "security": "tls", "sni": "quiet-meadow-pages-qx.pages.dev",
             "type": "ws", "host": "quiet-meadow-pages-qx.pages.dev", "path": canonical_path,
