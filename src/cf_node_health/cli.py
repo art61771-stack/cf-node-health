@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from .checker import VlessChecker
-from .manager import (CANDIDATE_URL, PublicationUnconfirmed, fetch_text, load_state,
+from .manager import (CANDIDATE_URL, PublicationPayloadError, PublicationUnconfirmed, fetch_text, load_state,
                       post_maintenance, run_manager, run_rebuild_best)
 from .models import RANGES
 from .parser import parse_qx
@@ -107,6 +107,25 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         # The maintenance endpoint is the authoritative published configuration.
         # Do not advance local failure/rejection state unless its POST succeeds.
+        if args.rebuild_best:
+            checked = sum(row.get("pool_checked", 0) for row in outcome.report.get("regions", []))
+            eligible = sum(row.get("eligible", 0) for row in outcome.report.get("regions", []))
+            print(f"Health results ready: mode=rebuild_best pools_checked={checked} eligible={eligible} selected={len(outcome.nodes)} publication_ack=not_received.", file=sys.stderr)
+        else:
+            failed_slots = [f"{row['region']}:{row['index']:02d}" for row in outcome.report.get("checks", [])
+                            if not row.get("ok")]
+            summary = (
+                "Health results ready: mode=ordinary "
+                f"slots={outcome.report.get('slots', len(outcome.nodes))} "
+                f"healthy={outcome.report.get('healthy', 0)} "
+                f"failed={outcome.report.get('failed', 0)} "
+                f"replaced={outcome.report.get('replaced', 0)} "
+                f"shape_valid={outcome.report.get('shape_valid', True)} "
+                "publication_ack=not_received."
+            )
+            print(summary, file=sys.stderr)
+            if failed_slots:
+                print("failed_slots=" + ",".join(failed_slots), file=sys.stderr)
         stage = "maintenance_publication"
         post_maintenance(maintenance_url, maintenance_token, outcome.add_txt, outcome.report)
         publication_ack = "confirmed"
@@ -125,8 +144,13 @@ def main(argv: list[str] | None = None) -> int:
             for row in outcome.report["replacements"]:
                 print(f"- {row['region']}/{row['index']:02d}: " + ("replaced" if row["replaced"] else "unfilled"))
         return 0
-    except PublicationUnconfirmed:
-        print(f"Publication status is unconfirmed at stage={stage} publication_ack=unconfirmed. Check the remote configuration/digest before rerunning.",
+    except PublicationPayloadError as exc:
+        print(f"Health run failed safely at stage=maintenance_publication publication_ack=not_sent code={exc.code}.",
+              file=sys.stderr)
+        return 1
+    except PublicationUnconfirmed as exc:
+        code = exc.code if re.fullmatch(r"publication_[a-z0-9_]{1,36}", exc.code) else "publication_unconfirmed"
+        print(f"Publication status is unconfirmed at stage={stage} publication_ack=unconfirmed code={code}. Check the remote configuration/digest before rerunning.",
               file=sys.stderr)
         return 1
     except Exception as exc:

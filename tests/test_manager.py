@@ -4,7 +4,7 @@ import random
 import unittest
 from unittest.mock import Mock, patch
 
-from cf_node_health.manager import (PublicationUnconfirmed, StateValidationError,
+from cf_node_health.manager import (PublicationPayloadError, PublicationUnconfirmed, StateValidationError,
                                     load_state, parse_candidates, post_maintenance, run_manager)
 from cf_node_health.models import CheckResult, Node, REGIONS
 
@@ -165,8 +165,9 @@ class ManagerTests(unittest.TestCase):
 
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_rejects_incomplete_payload_before_network(self, request):
-        with self.assertRaisesRegex(ValueError, "exactly 50 VLESS"):
+        with self.assertRaises(PublicationPayloadError) as raised:
             post_maintenance("https://maintenance.invalid", "secret", "vless://only-one\\n", {"complete": True})
+        self.assertEqual("publication_payload_invalid", raised.exception.code)
         request.assert_not_called()
 
     @patch("cf_node_health.manager.requests.post")
@@ -188,15 +189,31 @@ class ManagerTests(unittest.TestCase):
         response.raise_for_status.return_value = None
         response.json.return_value = {"success": True, "count": 50, "sha256": "0" * 64}
         request.return_value = response
-        with self.assertRaisesRegex(RuntimeError, "does not match"):
+        with self.assertRaises(PublicationUnconfirmed) as raised:
             post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual("publication_ack_mismatch", raised.exception.code)
+
 
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_transport_failure_is_not_retried(self, request):
         import requests
         request.side_effect = requests.Timeout("synthetic timeout")
-        with self.assertRaises(PublicationUnconfirmed):
+        with self.assertRaises(PublicationUnconfirmed) as raised:
             post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual("publication_timeout", raised.exception.code)
+        self.assertEqual(1, request.call_count)
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_http_error_reports_status_without_retry(self, request):
+        import requests
+        response = Mock()
+        error = requests.HTTPError("synthetic private response")
+        error.response = Mock(status_code=503)
+        response.raise_for_status.side_effect = error
+        request.return_value = response
+        with self.assertRaises(PublicationUnconfirmed) as raised:
+            post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual("publication_http_503", raised.exception.code)
         self.assertEqual(1, request.call_count)
 
     @patch("cf_node_health.manager.requests.post")
@@ -205,8 +222,10 @@ class ManagerTests(unittest.TestCase):
         response.raise_for_status.return_value = None
         response.json.side_effect = ValueError("invalid JSON")
         request.return_value = response
-        with self.assertRaisesRegex(RuntimeError, "acknowledgement is invalid"):
+        with self.assertRaises(PublicationUnconfirmed) as raised:
             post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+        self.assertEqual("publication_ack_invalid_json", raised.exception.code)
+
 
 if __name__ == "__main__":
     unittest.main()
