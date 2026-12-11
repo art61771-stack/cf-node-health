@@ -323,23 +323,45 @@ def render_add(nodes: list[Node], node_uuid: str) -> str:
 class PublicationUnconfirmed(RuntimeError):
     """The client cannot prove whether the maintenance endpoint published the payload."""
 
+    def __init__(self, code: str) -> None:
+        if not re.fullmatch(r"publication_[a-z0-9_]{1,36}", code):
+            raise ValueError("invalid internal publication error code")
+        self.code = code
+        super().__init__(code)
+
+
+class PublicationPayloadError(ValueError):
+    """A local payload validation error rejected before making any request."""
+
+    def __init__(self) -> None:
+        self.code = "publication_payload_invalid"
+        super().__init__(self.code)
+
 
 def post_maintenance(url: str, token: str, add_txt: str, report: dict, timeout: float = 30.0) -> dict:
     lines = [line for line in add_txt.strip().splitlines() if line]
     if len(lines) != 50 or not all(line.startswith("vless://") for line in lines):
-        raise ValueError("maintenance payload must contain exactly 50 VLESS lines")
+        raise PublicationPayloadError()
     digest = hashlib.sha256(add_txt.encode()).hexdigest()
     try:
         response = requests.post(url, headers={"Authorization": f"Bearer {token}"},
                                  json={"add_txt": add_txt, "expected_sha256": digest, "report": report}, timeout=timeout)
         response.raise_for_status()
-    except requests.RequestException as exc:
-        raise PublicationUnconfirmed("maintenance endpoint did not confirm publication") from exc
+    except requests.Timeout:
+        raise PublicationUnconfirmed("publication_timeout") from None
+    except requests.HTTPError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if not isinstance(status, int) or not 100 <= status <= 599:
+            status = getattr(locals().get("response"), "status_code", None)
+        code = f"publication_http_{status}" if isinstance(status, int) and 100 <= status <= 599 else "publication_http_error"
+        raise PublicationUnconfirmed(code) from None
+    except requests.RequestException:
+        raise PublicationUnconfirmed("publication_transport_error") from None
     try:
         acknowledgement = response.json()
-    except ValueError as exc:
-        raise PublicationUnconfirmed("maintenance acknowledgement is invalid") from exc
+    except ValueError:
+        raise PublicationUnconfirmed("publication_ack_invalid_json") from None
     if (not isinstance(acknowledgement, dict) or acknowledgement.get("success") is not True
             or acknowledgement.get("count") != 50 or acknowledgement.get("sha256") != digest):
-        raise PublicationUnconfirmed("maintenance acknowledgement does not match published payload")
+        raise PublicationUnconfirmed("publication_ack_mismatch")
     return acknowledgement

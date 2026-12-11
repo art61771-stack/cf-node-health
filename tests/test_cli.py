@@ -24,8 +24,10 @@ class CliCommitOrderingTests(unittest.TestCase):
         self.status.write_text('{"old":"status"}\n', encoding="utf-8")
         self.outcome = SimpleNamespace(
             complete=True,
+            nodes=[],
             state={"version": 2, "failures": {}},
-            report={"complete": True, "healthy": 50, "failed": 0, "replaced": 0,
+            report={"complete": True, "slots": 50, "shape_valid": True,
+                    "healthy": 50, "failed": 0, "replaced": 0,
                     "checks": [], "replacements": [], "shortages": {}},
             add_txt="replacement payload\n",
         )
@@ -62,10 +64,10 @@ class CliCommitOrderingTests(unittest.TestCase):
 
     def test_unconfirmed_publication_warns_before_rerun(self):
         output = io.StringIO()
-        with patch.object(cli, "post_maintenance", side_effect=cli.PublicationUnconfirmed("opaque")):
+        with patch.object(cli, "post_maintenance", side_effect=cli.PublicationUnconfirmed("publication_timeout")):
             with contextlib.redirect_stderr(output):
                 self.assertEqual(1, cli.main(self.args()))
-        self.assertIn("Publication status is unconfirmed at stage=maintenance_publication publication_ack=unconfirmed.", output.getvalue())
+        self.assertIn("Publication status is unconfirmed at stage=maintenance_publication publication_ack=unconfirmed code=publication_timeout.", output.getvalue())
         self.assertIn("Check the remote configuration/digest before rerunning.", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual('{"old":"status"}\n', self.status.read_text(encoding="utf-8"))
@@ -103,9 +105,13 @@ class CliCommitOrderingTests(unittest.TestCase):
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
 
     def test_success_publishes_before_persisting_state(self):
+        output = io.StringIO()
         with patch.object(cli, "post_maintenance") as post:
-            self.assertEqual(0, cli.main(self.args()))
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(0, cli.main(self.args()))
         post.assert_called_once()
+        self.assertIn("Health results ready: mode=ordinary slots=50 healthy=50 failed=0 replaced=0 shape_valid=True publication_ack=not_received.", output.getvalue())
+        self.assertNotIn("replacement payload", output.getvalue())
         self.assertEqual(self.outcome.state, json.loads(self.state.read_text(encoding="utf-8")))
         self.assertEqual(self.outcome.report, json.loads(self.status.read_text(encoding="utf-8")))
 
