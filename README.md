@@ -4,7 +4,8 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 
 ## Safety and behavior
 
-- The current workflow schedules an ordinary health run at `17 21 * * *` UTC (05:17 Asia/Shanghai, once daily). The former scheduled full-pool rebuild is paused; `rebuild_best=true` remains available through manual dispatch.
+- The health workflow remains remotely `disabled_manually`. The schedule below describes the checked-in configuration, not an enabled production job. This round is a local candidate only; do not enable, dispatch, or rerun it remotely as part of this change.
+- The checked-in workflow schedules an ordinary health run at `17 21 * * *` UTC (05:17 Asia/Shanghai, once daily). The former scheduled full-pool rebuild is paused; `rebuild_best=true` remains configured for manual dispatch, but is not permission to execute it.
 - Pull requests and pushes to `main` run a separate read-only validation workflow (tests, compile, dependency check, wheel build); it has no secrets and never invokes the health manager.
 - The manual `preflight` workflow fetches and validates only the subscription and anonymous local state. It uses `SUBSCRIPTION_URL` alone, has read-only repository permissions, and never probes nodes, calls the maintenance endpoint, or writes state. It reports only counts and safe phase/error codes.
 - Scheduled health runs deliberately pass `--force-replace-failed`, so they can replace a node after one failed round. A manual run retains the two-consecutive-failure threshold unless `force_replace_failed=true` is explicitly selected.
@@ -25,9 +26,40 @@ A private-repository-oriented GitHub Actions job that checks a fixed 50-node Qua
 - Before publishing a complete result, the CLI emits an anonymous readiness summary. A timeout, HTTP error status, invalid JSON ACK or digest mismatch is reported with a stable safe code; the client never logs response bodies or credentials and never automatically retries. An uncertain ACK must be reconciled before rerunning.
 
 - Rebuild reports are anonymous: per-region `pool_checked`, `eligible`, `selected`, and aggregate selected latency statistics only. Endpoint strings, full URIs, and UUIDs are never included; the complete candidate/selected lists remain in process memory only.
-- Console output contains aggregate counts and anonymous region/index only. It never intentionally logs subscription content, UUIDs, full node URIs, maintenance token, or candidate endpoint credentials.
+- Console output contains aggregate counts, anonymous region/index, and publication metadata (random attempt ID, payload digest, byte/line counts). The digest is a configuration fingerprint, not encryption. It never intentionally logs subscription content, UUID credentials, full node URIs, maintenance token, or candidate endpoint credentials.
 - On failure, the CLI reports a fixed processing stage and, for known input-validation failures, a stable non-sensitive error code. It never prints exception text or rejected input; this helps distinguish parse/state/check/publish/persist failures without exposing subscription data.
 - The concurrency group queues overlapping scheduled/manual runs instead of cancelling the active run. The checkout is full-depth because the last step commits and pushes only anonymous state/status files.
+
+## Anonymous publication receipts and failure handling
+
+The CLI accepts `--receipt-dir` (default `diagnostics/publication`). Each publication attempt uses an independent random UUID hex attempt ID and writes `publication-<uuidhex>.json` in that directory. The attempt ID is not a payload digest: identical payloads on separate attempts must still have different IDs. Preflight or failures before publication need not produce a receipt. Do not commit receipts.
+
+Receipts use a strict metadata-only field whitelist:
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | Receipt format version |
+| `attempt_id` | Independent random UUID hex identifier for this publication attempt |
+| `payload_sha256` | SHA-256 of the exact UTF-8 encoded publication payload bytes, not JSON serialization, an endpoint hash, or a normalized body |
+| `payload_bytes` | Length of those exact UTF-8 payload bytes |
+| `nonempty_lines` | Count of nonempty payload lines; no line content |
+| `created_at`, `updated_at` | UTC timestamps; update time is present when recorded |
+| `phase` | `prepared`, `attempting`, or `finished` |
+| `publication_ack` | `not_sent`, `unconfirmed`, or `confirmed`, as supported by available evidence |
+| `code` | Optional allowlisted, stable safe error code; never raw exception text |
+
+No secrets, subscription/node text, full URI, UUID credential, endpoint, request/response body, or log text belong in a receipt. A payload digest is a fingerprint, not encryption; restrict access to artifacts appropriately.
+
+- `prepared`: pre-request evidence is saved. It does not prove that the remote service received or applied anything.
+- `attempting`: evidence is persisted before invoking publication. The process may stop before sending or after sending; this phase is not proof of either outcome.
+- `finished`: the attempt reached a locally observed outcome, not necessarily success. Inspect ACK and safe code; `finished` alone is not confirmation. A transport error, timeout, malformed/mismatched ACK, or interrupted process can leave publication uncertain even if the remote service applied it.
+- Only the validated success/count/digest ACK confirms publication. If writing the receipt fails after a confirmed ACK, the CLI exits nonzero, reports `publication_ack=confirmed`, and does **not** update local `state.json` or `status.json`. Do not republish merely because that run failed or local state is stale.
+
+The health command explicitly passes `--receipt-dir diagnostics/publication`. Immediately after that step and before the commit step, `if: always()` attempts to upload **only** `diagnostics/publication/publication-*.json` using `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (v4.6.2, previously verified against GitHub read-only). Its artifact name is `publication-receipts-${{ github.run_id }}-${{ github.run_attempt }}`, retention is seven days, and missing files are ignored. It never uploads `data/**`, logs, or node/request/response bodies. The commit allowlist remains only `data/state.json data/status.json`; receipt upload does not turn a failed health run into a successful run or permit its commit step.
+
+**Uncertain publication must not be retried.** Stop and reconcile the remote active configuration/digest through an authorized, private operational channel before considering any separate approved attempt. Neither `prepared`/`attempting` nor a missing receipt is sufficient evidence to rerun. Artifact upload is best-effort: runner termination, skipped upload, upload failure, deletion, or seven-day expiration can remove evidence. **Artifact absence or disappearance is not proof that no request was sent.** A confirmed ACK must remain treated as confirmed even when final receipt persistence failed.
+
+Receipts are evidence, **not a cross-runner publication gate**, durable distributed lock, or server-side idempotency guarantee. The concurrency group serializes this workflow only; it does not exclude another workflow, runner, or manual client. Keep the remote workflow `disabled_manually`; this local candidate does not change remote settings or authorize a real publication. These receipts cannot be retroactively reconstructed for old runs and make no claim about what those runs sent or applied. This round performs only local file edits and offline tests: no network writes, commits, pushes, workflow runs, or real-node probes.
 
 ## Required repository secrets
 

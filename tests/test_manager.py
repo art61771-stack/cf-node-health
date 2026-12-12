@@ -172,7 +172,7 @@ class ManagerTests(unittest.TestCase):
 
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_payload_and_acknowledgement(self, request):
-        response = Mock()
+        response = Mock(status_code=200)
         response.raise_for_status.return_value = None
         digest = hashlib.sha256(ADD_TXT.encode()).hexdigest()
         response.json.return_value = {"success": True, "count": 50, "sha256": digest}
@@ -182,10 +182,54 @@ class ManagerTests(unittest.TestCase):
         payload = request.call_args.kwargs["json"]
         self.assertEqual(digest, payload["expected_sha256"])
         self.assertEqual("Bearer secret", request.call_args.kwargs["headers"]["Authorization"])
+        self.assertIs(False, request.call_args.kwargs["allow_redirects"])
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_rejects_unsafe_urls_before_network(self, request):
+        urls = [
+            "http://maintenance.invalid/private-marker",
+            "https:///private-marker",
+            "https://user:private-marker@maintenance.invalid",
+            "https://user@maintenance.invalid/private-marker",
+            "https://@maintenance.invalid/private-marker",
+            "https://maintenance.invalid/#private-marker",
+            "https://maintenance.invalid/private-marker#",
+            "https://[invalid-private-marker",
+            "https://maintenance.invalid/\nprivate-marker",
+            "//maintenance.invalid/private-marker",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                with self.assertRaises(PublicationPayloadError) as raised:
+                    post_maintenance(url, "secret", ADD_TXT, {"complete": True})
+                self.assertEqual("publication_url_invalid", raised.exception.code)
+                self.assertEqual("publication_url_invalid", str(raised.exception))
+                self.assertNotIn("private-marker", str(raised.exception))
+                request.assert_not_called()
+
+    @patch("cf_node_health.manager.requests.post")
+    def test_maintenance_rejects_redirects_without_following_or_reading_ack(self, request):
+        digest = hashlib.sha256(ADD_TXT.encode()).hexdigest()
+        for status in (301, 302, 307, 308):
+            with self.subTest(status=status):
+                request.reset_mock()
+                response = Mock(status_code=status)
+                response.headers = {"Location": "http://private-marker.invalid/secret"}
+                response.json.return_value = {"success": True, "count": 50, "sha256": digest}
+                request.return_value = response
+                with self.assertRaises(PublicationUnconfirmed) as raised:
+                    post_maintenance("https://maintenance.invalid", "secret", ADD_TXT, {"complete": True})
+                self.assertEqual(f"publication_http_{status}", raised.exception.code)
+                self.assertEqual(f"publication_http_{status}", str(raised.exception))
+                self.assertNotIn("private-marker", str(raised.exception))
+                request.assert_called_once()
+                self.assertIs(False, request.call_args.kwargs["allow_redirects"])
+                response.raise_for_status.assert_not_called()
+                response.json.assert_not_called()
 
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_rejects_unconfirmed_payload(self, request):
-        response = Mock()
+        response = Mock(status_code=200)
         response.raise_for_status.return_value = None
         response.json.return_value = {"success": True, "count": 50, "sha256": "0" * 64}
         request.return_value = response
@@ -206,7 +250,7 @@ class ManagerTests(unittest.TestCase):
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_http_error_reports_status_without_retry(self, request):
         import requests
-        response = Mock()
+        response = Mock(status_code=503)
         error = requests.HTTPError("synthetic private response")
         error.response = Mock(status_code=503)
         response.raise_for_status.side_effect = error
@@ -218,7 +262,7 @@ class ManagerTests(unittest.TestCase):
 
     @patch("cf_node_health.manager.requests.post")
     def test_maintenance_rejects_non_json_acknowledgement(self, request):
-        response = Mock()
+        response = Mock(status_code=200)
         response.raise_for_status.return_value = None
         response.json.side_effect = ValueError("invalid JSON")
         request.return_value = response

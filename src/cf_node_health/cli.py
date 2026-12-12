@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 from .checker import VlessChecker
@@ -13,6 +14,7 @@ from .manager import (CANDIDATE_URL, PublicationPayloadError, PublicationUnconfi
                       post_maintenance, run_manager, run_rebuild_best)
 from .models import RANGES
 from .parser import parse_qx
+from .receipt import ConfirmedReceiptError, publish_with_receipt
 
 
 def _secret(name: str) -> str:
@@ -32,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force-slots", default="", help="comma-separated anonymous slots, e.g. HK:02,HK:05")
     parser.add_argument("--state", default="data/state.json")
     parser.add_argument("--status", default="data/status.json")
+    parser.add_argument("--receipt-dir", default="diagnostics/publication",
+                        help="anonymous per-attempt publication evidence directory")
     parser.add_argument("--preflight-only", action="store_true",
                         help="validate subscription and state without probing nodes or publishing")
     args = parser.parse_args(argv)
@@ -42,6 +46,10 @@ def main(argv: list[str] | None = None) -> int:
         status_path = Path(args.status)
         if state_path.resolve() == status_path.resolve():
             raise ValueError("state and status paths must differ")
+        receipt_dir = Path(args.receipt_dir).resolve()
+        for output_path in (state_path.resolve(), status_path.resolve()):
+            if receipt_dir == output_path or receipt_dir in output_path.parents:
+                raise ValueError("publication evidence must be separate from state and status")
         stage = "secret_loading"
         subscription_url = _secret("SUBSCRIPTION_URL")
         if args.preflight_only:
@@ -126,8 +134,17 @@ def main(argv: list[str] | None = None) -> int:
             print(summary, file=sys.stderr)
             if failed_slots:
                 print("failed_slots=" + ",".join(failed_slots), file=sys.stderr)
-        stage = "maintenance_publication"
-        post_maintenance(maintenance_url, maintenance_token, outcome.add_txt, outcome.report)
+        stage = "publication_evidence"
+        receipt_path = receipt_dir / f"publication-{uuid.uuid4().hex}.json"
+
+        def publish():
+            nonlocal stage, publication_ack
+            stage = "maintenance_publication"
+            publication_ack = "unconfirmed"
+            return post_maintenance(maintenance_url, maintenance_token, outcome.add_txt, outcome.report)
+
+        publish_with_receipt(receipt_path, outcome.add_txt, publish, _write_json,
+                             lambda message: print(message, file=sys.stderr))
         publication_ack = "confirmed"
         stage = "state_persistence"
         _write_json(state_path, outcome.state)
@@ -144,8 +161,12 @@ def main(argv: list[str] | None = None) -> int:
             for row in outcome.report["replacements"]:
                 print(f"- {row['region']}/{row['index']:02d}: " + ("replaced" if row["replaced"] else "unfilled"))
         return 0
+    except ConfirmedReceiptError:
+        print("Health run failed at stage=publication_evidence publication_ack=confirmed; do not republish.", file=sys.stderr)
+        return 1
     except PublicationPayloadError as exc:
-        print(f"Health run failed safely at stage=maintenance_publication publication_ack=not_sent code={exc.code}.",
+        code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"publication_[a-z0-9_]{1,36}", exc.code) else "publication_payload_invalid"
+        print(f"Health run failed safely at stage=maintenance_publication publication_ack=not_sent code={code}.",
               file=sys.stderr)
         return 1
     except PublicationUnconfirmed as exc:
