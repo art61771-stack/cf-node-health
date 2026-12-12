@@ -83,7 +83,15 @@ jobs:
           if [[ -n "$FORCE_SLOTS" ]]; then
             args+=(--force-slots "$FORCE_SLOTS")
           fi
-          cf-node-health "${args[@]}"
+          cf-node-health --receipt-dir diagnostics/publication "${args[@]}"
+      - name: Upload anonymous publication receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publication-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: diagnostics/publication/publication-*.json
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Commit changed state and generated files
         shell: bash
         run: |

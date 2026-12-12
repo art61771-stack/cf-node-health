@@ -333,19 +333,33 @@ class PublicationUnconfirmed(RuntimeError):
 class PublicationPayloadError(ValueError):
     """A local payload validation error rejected before making any request."""
 
-    def __init__(self) -> None:
-        self.code = "publication_payload_invalid"
-        super().__init__(self.code)
+    def __init__(self, code: str = "publication_payload_invalid") -> None:
+        if not re.fullmatch(r"publication_[a-z0-9_]{1,36}", code):
+            raise ValueError("invalid internal publication error code")
+        self.code = code
+        super().__init__(code)
 
 
 def post_maintenance(url: str, token: str, add_txt: str, report: dict, timeout: float = 30.0) -> dict:
+    try:
+        if not isinstance(url, str) or any(ord(char) <= 32 or ord(char) == 127 for char in url):
+            raise ValueError
+        target = urllib.parse.urlsplit(url)
+        if (target.scheme != "https" or not target.hostname
+                or target.username is not None or target.password is not None or "#" in url):
+            raise ValueError
+    except ValueError:
+        raise PublicationPayloadError("publication_url_invalid") from None
     lines = [line for line in add_txt.strip().splitlines() if line]
     if len(lines) != 50 or not all(line.startswith("vless://") for line in lines):
         raise PublicationPayloadError()
     digest = hashlib.sha256(add_txt.encode()).hexdigest()
     try:
         response = requests.post(url, headers={"Authorization": f"Bearer {token}"},
-                                 json={"add_txt": add_txt, "expected_sha256": digest, "report": report}, timeout=timeout)
+                                 json={"add_txt": add_txt, "expected_sha256": digest, "report": report},
+                                 timeout=timeout, allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise PublicationUnconfirmed(f"publication_http_{response.status_code}")
         response.raise_for_status()
     except requests.Timeout:
         raise PublicationUnconfirmed("publication_timeout") from None

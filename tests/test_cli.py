@@ -29,7 +29,7 @@ class CliCommitOrderingTests(unittest.TestCase):
             report={"complete": True, "slots": 50, "shape_valid": True,
                     "healthy": 50, "failed": 0, "replaced": 0,
                     "checks": [], "replacements": [], "shortages": {}},
-            add_txt="replacement payload\n",
+            add_txt="vless://test-only-placeholder\n" * 50,
         )
         self.env = patch.dict(os.environ, {
             "SUBSCRIPTION_URL": "https://subscription.invalid",
@@ -50,14 +50,15 @@ class CliCommitOrderingTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def args(self):
-        return ["--state", str(self.state), "--status", str(self.status)]
+        return ["--state", str(self.state), "--status", str(self.status),
+                "--receipt-dir", str(self.state.parent / "receipts")]
 
     def test_post_failure_does_not_advance_state_or_status(self):
         output = io.StringIO()
         with patch.object(cli, "post_maintenance", side_effect=RuntimeError("secret marker must not leak")):
             with contextlib.redirect_stderr(output):
                 self.assertEqual(1, cli.main(self.args()))
-        self.assertIn("stage=maintenance_publication publication_ack=not_received: RuntimeError", output.getvalue())
+        self.assertIn("stage=maintenance_publication publication_ack=unconfirmed: RuntimeError", output.getvalue())
         self.assertNotIn("secret marker", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual('{"old":"status"}\n', self.status.read_text(encoding="utf-8"))
@@ -125,8 +126,13 @@ class CliCommitOrderingTests(unittest.TestCase):
 
     def test_state_persistence_failure_is_labeled_after_confirmed_publication(self):
         output = io.StringIO()
+        write_json = cli._write_json
+        def write(path, value):
+            if path == self.state:
+                raise OSError("private local path")
+            return write_json(path, value)
         with patch.object(cli, "post_maintenance") as post:
-            with patch.object(cli, "_write_json", side_effect=OSError("private local path")):
+            with patch.object(cli, "_write_json", side_effect=write):
                 with contextlib.redirect_stderr(output):
                     self.assertEqual(1, cli.main(self.args()))
         post.assert_called_once()
@@ -162,6 +168,77 @@ class CliCommitOrderingTests(unittest.TestCase):
         self.assertNotIn("endpoint", output.getvalue())
         self.assertEqual('{"old":"state"}\n', self.state.read_text(encoding="utf-8"))
         self.assertEqual(self.outcome.report, json.loads(self.status.read_text(encoding="utf-8")))
+
+    def test_receipt_directory_alias_with_status_is_rejected_before_fetch(self):
+        with patch.object(cli, "fetch_text") as fetch:
+            self.assertEqual(1, cli.main(self.args() + ["--receipt-dir", str(self.status.parent)]))
+        fetch.assert_not_called()
+
+    def test_evidence_write_failure_blocks_post(self):
+        with patch.object(cli, "_write_json", side_effect=OSError("private-marker")):
+            with patch.object(cli, "post_maintenance") as post:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(1, cli.main(self.args()))
+        post.assert_not_called()
+        self.assertEqual('{"old":"state"}\n', self.state.read_text())
+
+    def test_confirmed_receipt_failure_does_not_advance_state(self):
+        write_json = cli._write_json
+        def write(path, value):
+            if value.get("publication_ack") == "confirmed":
+                raise OSError("private-marker")
+            return write_json(path, value)
+        output = io.StringIO()
+        with patch.object(cli, "_write_json", side_effect=write):
+            with patch.object(cli, "post_maintenance") as post:
+                with contextlib.redirect_stderr(output):
+                    self.assertEqual(1, cli.main(self.args()))
+        post.assert_called_once()
+        self.assertIn("publication_ack=confirmed", output.getvalue())
+        self.assertNotIn("private-marker", output.getvalue())
+        self.assertEqual('{"old":"state"}\n', self.state.read_text())
+        self.assertEqual('{"old":"status"}\n', self.status.read_text())
+
+    def test_successive_attempts_keep_separate_evidence(self):
+        with patch.object(cli, "post_maintenance"):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, cli.main(self.args()))
+                self.assertEqual(0, cli.main(self.args()))
+        receipts = list((self.state.parent / "receipts").glob("publication-*.json"))
+        self.assertEqual(2, len(receipts))
+        for path in receipts:
+            value = json.loads(path.read_text())
+            self.assertEqual("confirmed", value["publication_ack"])
+            self.assertEqual("publication-" + value["attempt_id"], path.stem)
+
+    def test_status_write_failure_preserves_confirmed_receipt(self):
+        write_json = cli._write_json
+        def write(path, value):
+            if path == self.status:
+                raise OSError("private-marker")
+            return write_json(path, value)
+        output = io.StringIO()
+        with patch.object(cli, "_write_json", side_effect=write):
+            with patch.object(cli, "post_maintenance", return_value={"secret": "private-marker"}) as post:
+                with contextlib.redirect_stderr(output):
+                    self.assertEqual(1, cli.main(self.args()))
+        post.assert_called_once()
+        self.assertIn("stage=status_persistence publication_ack=confirmed", output.getvalue())
+        receipt = next((self.state.parent / "receipts").glob("publication-*.json"))
+        self.assertEqual("confirmed", json.loads(receipt.read_text())["publication_ack"])
+        self.assertNotIn("private-marker", receipt.read_text() + output.getvalue())
+        self.assertEqual(self.outcome.state, json.loads(self.state.read_text()))
+        self.assertEqual('{"old":"status"}\n', self.status.read_text())
+
+    def test_payload_error_log_rejects_unsafe_code(self):
+        error = cli.PublicationPayloadError()
+        error.code = "private-marker\nsecret-token"
+        output = io.StringIO()
+        with patch.object(cli, "post_maintenance", side_effect=error):
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(1, cli.main(self.args()))
+        self.assertIn("publication_ack=not_sent code=publication_payload_invalid", output.getvalue())
+        self.assertNotIn("private-marker", output.getvalue())
 
     def test_atomic_json_write_replaces_complete_document(self):
         cli._write_json(self.state, {"complete": True, "values": [1, 2]})
